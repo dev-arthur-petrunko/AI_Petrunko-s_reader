@@ -132,6 +132,17 @@ as a first-class state, so the engine handoff never leaves two things talking at
 - **Heal waits for a healthy stretch.** After an edge failure the player stays on the
   browser voice until 3 consecutive paragraphs succeed, then retries edge — no bouncing
   onto a still-broken voice every paragraph.
+- **Small chunks, notes read as notes.** Chunks are capped at 40 words / 1400 chars (was
+  70/2400): a smaller slice synthesises within the timeout (a 400-word chunk could exceed
+  43 s and fall back to the browser voice — the "broken voice"), pauses nothing big on
+  an error, and only holds a short piece at pause. For raw notes/minutes, single line
+  breaks and tab-indented lines used to collapse into one giant paragraph in `marked`;
+  `formatForTts` turns prose line breaks into `<br>` (each line reads as its own sentence)
+  and drops tab-fences so non-code indents never render as a `<pre>` code block — while
+  leaving list/table markers alone so the on-screen Markdown isn't corrupted. Table
+  separator rows and bullet markers are cleaned only in the raw fallback so they aren't
+  spoken aloud. English-voice splitting ignores runs of fewer than 4 Latin letters, so a
+  note full of abbreviations doesn't ping-pong between voices per word.
 - **Collision-resistant browser cache key.** The Cache Storage key mixes text length with
   two 32-bit hashes (FNV-1a + multiply-31); a single 32-bit hash could collide on large
   books and serve one segment's audio for another.

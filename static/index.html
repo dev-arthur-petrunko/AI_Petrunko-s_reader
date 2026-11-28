@@ -498,8 +498,12 @@ function buildChunks(){
   const SEL='p,h1,h2,h3,h4,h5,h6,li,td,th,pre,dt,dd';
   // лишаємо тільки зовнішні елементи: без дублювання вкладених (li>p тощо)
   const els=Array.from(artEl.querySelectorAll(SEL)).filter(el=>!(el.parentElement&&el.parentElement.closest(SEL)));
-  const CHUNK_MAX_WORDS=70;
-  const CHUNK_MAX_CHARS=2400;
+  // МЕЛКІ чанки: 70 слів/2400 символів = до ~43с синтезу одного запиту —
+  // edge-tts часто не встигав (таймаут 9+26с), сегмент «падав» і голос
+  // «ламався» на фолбек. 40 слів/1400 символів синтезуються за ~15–20с,
+  // встигають у таймаут і притримують менше тексту на паузі/помилці
+  const CHUNK_MAX_WORDS=40;
+  const CHUNK_MAX_CHARS=1400;
   let wordOffset=0;
   const items=[];
   els.forEach(el=>{
@@ -635,6 +639,39 @@ function highlightChunk(i){
   if(el){currentChunkEl=el;el.classList.add('reading');el.scrollIntoView({behavior:'smooth',block:'center'})}
 }
 
+// Markdown для озвучення. Головне: одиночні переноси рядків (просто Enter,
+// без порожнього рядка) marked З'ЄДНУВАВ в один абзац — конспект читався як
+// один суцільний монолог («немає поділу на дрібні обзаці»). Вставляємо <br>,
+// щоб кожен рядок ставав окремим реченням із паузою.
+// ВАЖЛИВО: НЕ чіпаємо маркери списків/таблиць/відступи — їх уже поглинає
+// markdown, а ми мали б зіпсувати ВІДОБРАЖЕННЯ на екрані
+function formatForTts(src){
+  let s=String(src).replace(/\r\n?/g,'\n');
+  // таб-відступ поза кодом ставав <pre> (псевдокод з нотаток) — заміна на пробіл
+  let inFence=false;
+  s=s.split('\n').map(line=>{
+    if(/^\s*```/.test(line)){inFence=!inFence;return line}
+    if(inFence)return line;
+    return line.replace(/^\t+/,' ');
+  }).join('\n');
+  s=s.replace(/\n{3,}/g,'\n\n');
+  // одиниці розділення: <br> тільки в «прозових» блоках; списки/таблиці/заголовки
+  // marked і так розбиває сам (інакше <br> склеїв би li в один пункт)
+  return s.split(/\n{2,}/).map(b=>{
+    if(/^\s*(?:#{1,6}\s|```|>|[-*+]\s|\d+\.\s|\|)/.test(b)||/^\s*$/.test(b))return b;
+    return b.replace(/\n/g,'<br>\n');
+  }).join('\n\n');
+}
+
+// очищення СИРОГО тексту для фолбека (там немає markdown): маркери списків і
+// роздільники таблиць потрапляють у textContent і промовляються вголос
+function cleanRawForTts(s){
+  return s
+    .replace(/^[ \t]*\|[ \t:|-]+$/gm,'')
+    .replace(/^[ \t]*([-*+]|\d+\.)[ \t]+/gm,'$1 ')
+    .replace(/[ \t]+\|[ \t]+/g,' | ');
+}
+
 function openReader(){
   const t=editor.value.trim();if(!t)return;
   // новий текст: зупиняємо попереднє читання і скидаємо завантажувачі
@@ -646,6 +683,10 @@ function openReader(){
   // покоління рендеру: при швидкому повторному відкритті застосовується
   // лише останній виклик, старі setTimeout не встигають «перемішати» чанки
   const rgen=++renderGen;
+  // для озвучення форматуємо текст (переноси → <br>, чистимо таблиці);
+  // у винятку (падіння marked) читаємо очищений сирий текст — теж з розділенням
+  let src=formatForTts(t);
+  const rawFallback=()=>cleanRawForTts(src).replace(/\n/g,'\n\n');
   // Індикатор показуємо СИНХРОННО для великих текстів: подальший рендер
   // блокує потік JS на секунди — відкладений показ не встиг би намалюватись.
   // Для малих текстів (рендер <100мс) індикатор не показується взагалі
@@ -685,7 +726,7 @@ function openReader(){
     // текст уже змінили — цей виклик нічого не рендерить
     if(rgen!==renderGen)return;
     try{
-      artEl.innerHTML=DOMPurify.sanitize(marked.parse(t),{ADD_TAGS:['code','pre'],ADD_ATTR:['class']});
+      artEl.innerHTML=DOMPurify.sanitize(marked.parse(src),{ADD_TAGS:['code','pre'],ADD_ATTR:['class']});
       // підсвітка коду тільки для невеликих текстів — на великих книгах вона зависає
       if(t.length<=150000){
         let hl=0;
@@ -696,7 +737,7 @@ function openReader(){
       console.error('render failed, fallback:',e);
       try{
         artEl.innerHTML='';
-        t.split(/\n{2,}/).forEach(part=>{
+        rawFallback().split(/\n{2,}/).forEach(part=>{
           const ps=part.trim();if(!ps)return;
           const p=document.createElement('p');p.textContent=ps;artEl.appendChild(p);
         });
@@ -1216,7 +1257,7 @@ function languageSegments(text){
   }
   let letters=0;
   for(const g of groups)letters+=text.slice(g.start,g.end).replace(/[^A-Za-z]/g,'').length;
-  if(!groups.length||letters<2)return single;
+  if(!groups.length||letters<4)return single;   // 4 літери: однолітерові «і»/«no» не варті перемикання голосу
   // прикінцева пунктуація (крапка, кома, лапки) належить англійському реченню
   for(const g of groups){while(g.end<text.length&&/[^\p{L}\p{N}\s]/u.test(text[g.end]))g.end++;}
   const segs=[];let pos=0;
@@ -1288,7 +1329,7 @@ function segUrl(L,i){
 }
 function preloadChunk(chunkIdx){
   const L=getLoader(chunkIdx);
-  const n=Math.min(L.segs.length,3);
+  const n=Math.min(L.segs.length,4);
   for(let i=0;i<n;i++)segUrl(L,i).catch(()=>{});
 }
 function revokeLoader(chunkIdx){
@@ -1333,7 +1374,7 @@ function playSegments(L,chunkIdx,gen,startAt,resumeFrac){
       // ПОПЕРЕДНЯЄ ЗАВАНТАЖЕННЯ (lookahead 2): наступні ДВА сегменти готуються
       // вже зараз, поки грає поточний — на стику мов (ru→en, uk→en) синтез
       // встигає завершитись, і перемикання голосу відбувається без паузи
-      for(let j=i;j<Math.min(segs.length,i+2);j++){
+      for(let j=i;j<Math.min(segs.length,i+3);j++){
         if(!L.promises[j]&&!L.urls[j])load(j).catch(()=>{});
       }
       load(k).then(url=>{
