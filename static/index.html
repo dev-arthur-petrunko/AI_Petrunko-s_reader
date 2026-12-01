@@ -890,6 +890,9 @@ let chunkLoaders={},edgeFailStreak=0,healEdge=false,healAttempts=0;
 // щоб повертатись на edge лише після кількох «здорових» абзаців
 // (інакше одразу стрибав на «зламаний» голос і падав знову)
 let brOkStreak=0;
+// коли edge впав востаннє: лікування не частіше ніж раз за 45с —
+// інакше голос «стрибав» browser↔edge кожні 3 абзаци (чутно як «голос міняється»)
+let brLastFailAt=0;
 // чанки відповідають саме показаному тексту: інакше під час повільного рендеру
 // великого тексту можна стартувати й озвучувати ПОПЕРЕДНІЙ документ («читає не те»)
 let chunksReady=true;
@@ -916,6 +919,14 @@ function finishRender(rgen){
   // оновлюємо стан саме цього виклику рендеру
   if(rgen!==renderGen)return;
   chunksReady=true;
+  // прогрів перших абзаців: синтез стартує ВЖЕ поки користувач дивиться
+  // текст і натискає «Читати». Клік потрапить у кеш/триваючий запит сервера
+  // (дедуплікація) замість паузи 9–14с на першому абзаці
+  if(!playing&&ttsChunks.length){
+    curVoice=ttsVoice.value||curVoice||'uk-UA-PolinaNeural';
+    curRate=curRate||ttsSpeed.value||'+0%';
+    for(let c=0;c<Math.min(3,ttsChunks.length);c++)preloadChunk(c);
+  }
   const el=document.getElementById('render-ind');
   if(!el.hidden){
     el.classList.add('ri-done');
@@ -1145,9 +1156,11 @@ async function playEdge(startAt){
     // прибираємо завантажувачі чанків, які вже минули
     for(const k in chunkLoaders){if(+k<idx)revokeLoader(k);}
     if(gen!==ttsGeneration)return;
-    // передзавантаження початку наступного абзацу — прибирає паузу між абзацами
-    const target=idx+1;
-    if(target<ttsChunks.length)preloadChunk(target);
+    // передзавантаження НАСТУПНИХ ДВОХ абзаців ЦІЛКОМ — поки грає поточний,
+    // синтез наступних уже йде (старий варіант: один абзац і лише 4 сегменти —
+    // на мовних переходах наступний абзац не встигав і була пауза «довго грузить»)
+    if(idx+1<ttsChunks.length)preloadChunk(idx+1);
+    if(idx+2<ttsChunks.length)preloadChunk(idx+2);
     // відтворюємо сегменти; проблемні сегменти пропускаються всередині playSegments,
     // щоб абзац не перечитувався нескінченно
     await playSegments(L,idx,gen,startAt,resumeFrac);
@@ -1176,8 +1189,17 @@ async function playEdge(startAt){
     const resumeChar=e&&typeof e.resumeFrom==='number'?charsBefore(e.resumeFrom):0;
     if(e&&e.message==='TTS_TOO_LONG'){mode='browser';updateEngineBadge();readBr(resumeChar);return}
     if(e&&e.message==='TTS_OFFLINE'){
+      // нестійка мережа: ОДНА повторна спроба з того ж сегмента, і лише
+      // потім браузер. Раніше один збій мережі одразу міняв голос («голос
+      // міняється» на кожному короткочасному обриві)
+      edgeFailStreak++;
+      if(edgeFailStreak<=1){
+        const rf=typeof e.resumeFrom==='number'?e.resumeFrom:0;
+        setTimeout(()=>{if(gen===ttsGeneration)playEdge(rf)},600);
+        return;
+      }
       mode='browser';updateEngineBadge();
-      if(healAttempts<3){healAttempts++;healEdge=true;}
+      if(healAttempts<1){healAttempts++;healEdge=true;brLastFailAt=Date.now();}
       readBr(resumeChar);
       return;
     }
@@ -1187,7 +1209,7 @@ async function playEdge(startAt){
     // На наступному абзаці healEdge спробує повернути edge-голос.
     if(e&&e.message==='TTS_TIMEOUT'){
       mode='browser';updateEngineBadge();
-      if(healAttempts<3){healAttempts++;healEdge=true;}
+      if(healAttempts<1){healAttempts++;healEdge=true;brLastFailAt=Date.now();}
       readBr(resumeChar);
       return;
     }
@@ -1195,7 +1217,7 @@ async function playEdge(startAt){
     // жоден сегмент абзацу не згенерувався — одразу фолбек на голос браузера (без повтору абзацу)
     if(e&&e.allFailed){
       mode='browser';updateEngineBadge();
-      if(healAttempts<3){healAttempts++;healEdge=true;}
+      if(healAttempts<1){healAttempts++;healEdge=true;brLastFailAt=Date.now();}
       readBr(resumeChar);
       return;
     }
@@ -1208,7 +1230,7 @@ async function playEdge(startAt){
     }
     mode='browser';updateEngineBadge();
     // до 3 спроб кожного чанка вертатись на edge; далі читаємо browser доки новий старт
-    if(healAttempts<3){healAttempts++;healEdge=true;}
+    if(healAttempts<1){healAttempts++;healEdge=true;brLastFailAt=Date.now();}
     readBr(resumeChar);
   }
 }
@@ -1246,6 +1268,16 @@ function languageSegments(text){
   if(localeOfVoice(mainVoice).startsWith('en'))return single;
   const enVoice=englishVoiceFor(mainVoice);
   if(!enVoice||enVoice===mainVoice)return single;
+  // Частка латиниці: у технічних текстах (конспекти, нотатки) латиницею
+  // НАПИСАНІ цілі терміни, але кирилиці більше. Якщо латиниці менше 35%
+  // літер — абзац однакомовний: НЕ РІЖЕМО на два голоси (кожне перемикання
+  // звучить як «голос міняється»), а от змішані англ. речення (>35%) — ріжемо
+  let latin=0,cyr=0;
+  for(const ch of text){
+    if(ch>='A'&&ch<='z'&&!(ch>'Z'&&ch<'a'))latin++;
+    else if(ch>='Ѐ'&&ch<='ӿ')cyr++;
+  }
+  if(cyr>0&&latin<0.35*(latin+cyr))return single;
   const re=/[A-Za-z][A-Za-z'’]*(?:-[A-Za-z][A-Za-z'’]*)*/g;
   const groups=[];let m;
   while((m=re.exec(text))){
@@ -1329,8 +1361,9 @@ function segUrl(L,i){
 }
 function preloadChunk(chunkIdx){
   const L=getLoader(chunkIdx);
-  const n=Math.min(L.segs.length,4);
-  for(let i=0;i<n;i++)segUrl(L,i).catch(()=>{});
+  // УСІ сегменти чанка (сегмента в чанку 1–6, це дешево) — частковий
+  // префетч не встигав на швидких абзацах і чувалась пауза перед наступним
+  for(let i=0;i<L.segs.length;i++)segUrl(L,i).catch(()=>{});
 }
 function revokeLoader(chunkIdx){
   const L=chunkLoaders[chunkIdx];
@@ -1371,6 +1404,10 @@ function playSegments(L,chunkIdx,gen,startAt,resumeFrac){
       const seg=segs[k];
       // сегмент без літер/цифр читати нема сенсу — просто пропускаємо
       if(!/[\p{L}\p{N}]/u.test(seg.text)){if(i<segs.length)next();else done();return}
+      // індикатор очікування: поки готується сегмент ПОТОЧНОГО абзацу —
+      // статус ⏳ (старт відновить «N/total»). Без цього довгий перший
+      // синтез (9–14с) виглядав як «нічого не відбувається / довго грузить»
+      if(chunkIdx===idx&&!L.urls[k])document.getElementById('tts-st').textContent='⏳';
       // ПОПЕРЕДНЯЄ ЗАВАНТАЖЕННЯ (lookahead 2): наступні ДВА сегменти готуються
       // вже зараз, поки грає поточний — на стику мов (ru→en, uk→en) синтез
       // встигає завершитись, і перемикання голосу відбувається без паузи
@@ -1642,14 +1679,13 @@ function readBr(startChar){
 
 // наступний крок читання: якщо був фолбек на browser, пробуємо повернутись на edge
 function nextReadStep(){
-  // пробуємо edge ТІЛЬКИ між абзацами: healEdge боїться «зламаного» голоса,
-  // якщо він щойно впав на поточному. Після 3 послідовних вдалих абзаців у
-  // браузері пробуємо ще раз (відновлення хмарного голоса без зациклення)
-  if(healEdge){
-    if(brOkStreak>=3){healEdge=false;brOkStreak=0;mode='edge';updateEngineBadge();playEdge();return}
-    brOkStreak++;
-  }else{
-    brOkStreak++;
+  // ПОВЕРНЕННЯ НА EDGE — лише за суворих умов: 8 здорових абзаців поспіль,
+  // ≥45с з моменту останнього збою і ОДНА спроба на сесію (healAttempts<1).
+  // Раніше — після 3 абзаців, до 3 разів: при нестійкому мережі голос
+  // «бігав» browser↔edge кожні кілька абзаців (і було чути «часто міняється»)
+  brOkStreak++;
+  if(healEdge&&brOkStreak>=8&&Date.now()-brLastFailAt>=45000){
+    healEdge=false;mode='edge';updateEngineBadge();playEdge();return;
   }
   readBr();
 }
