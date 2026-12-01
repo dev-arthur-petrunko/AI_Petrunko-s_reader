@@ -129,9 +129,18 @@ as a first-class state, so the engine handoff never leaves two things talking at
   gap: single-digit milliseconds). The browser fallback picks the utterance language from
   the actual segment text (not only the saved locale) and falls back through sibling
   languages (uk↔ru) before giving up, so a mixed text never reads in a wrong/broken voice.
-- **Heal waits for a healthy stretch.** After an edge failure the player stays on the
-  browser voice until 3 consecutive paragraphs succeed, then retries edge — no bouncing
-  onto a still-broken voice every paragraph.
+- **The voice never bounces.** On a network blip the same segment is retried once (a single
+  dropped request no longer flips the voice), then the player reads with the browser voice
+  and returns to edge only after 8 consecutive clean paragraphs AND a 45 s cooldown, at most
+  once per session — no browser↔edge ping-pong that reads as "the voice keeps changing".
+  Chunks where Latin is under 35 % of letters are not split across languages, so
+  abbreviation-heavy notes don't switch voices per word.
+- **Warm start, no waiting.** When the render finishes the first three paragraphs start
+  synthesising immediately — pressing "Read" hits the server cache/in-flight dedup instead
+  of waiting 9–14 s on paragraph one (status shows ⏳ meanwhile). The next two whole
+  paragraphs are prefetched while the current one plays (measured inter-paragraph gap:
+  5–15 ms). The local server and Render's gunicorn run multithreaded so prefetch requests
+  don't queue behind each other.
 - **Small chunks, notes read as notes.** Chunks are capped at 40 words / 1400 chars (was
   70/2400): a smaller slice synthesises within the timeout (a 400-word chunk could exceed
   43 s and fall back to the browser voice — the "broken voice"), pauses nothing big on
